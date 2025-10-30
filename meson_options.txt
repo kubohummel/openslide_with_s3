@@ -59,3 +59,10 @@ option(
   value : true,
   description : 'Use ARM64 Advanced SIMD(Neon) intrinsic optimized paths',
 )
+# Added option to enable S3-backed file access.
+option(
+  's3',
+  type : 'boolean',
+  value : false,
+  description : 'Enable S3 object store access (requires libcurl and OpenSSL)',
+)
