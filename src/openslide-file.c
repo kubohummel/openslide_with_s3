@@ -27,7 +27,9 @@
 #include <string.h>
 #include <errno.h>
 #include <glib.h>
+#include <stdlib.h> // added for malloc, atoi
 
+#include "config.h"
 #include "openslide-private.h"
 
 #ifdef S3
@@ -56,13 +58,36 @@ static const char *SECRET_KEY;
 
 static time_t server_time_secs = 0;
 
-struct _openslide_file
-{
+/* Simple read-ahead cache size for S3-backed files.
+ * Tune this based on your workload; 256k–1M is usually a good starting point.
+ */
+#define S3_READAHEAD_BLOCK (256 * 1024)
+
+#define S3_PREFETCH_FRONT S3_READAHEAD_BLOCK
+
+
+// Added S3 HEAD cache structures
+typedef struct {
+    off_t size;
+    time_t saved;
+} HeadCacheEntry;
+
+static GHashTable *head_cache = NULL;
+static GMutex head_cache_mutex; // will be initialized once
+static int head_cache_ttl = 60; /* seconds; override with OPENSLIDE_S3_HEAD_CACHE_TTL */
+
+
+struct _openslide_file {
     char* path;
     char* url;
     off_t offset;
     off_t length;
     CURL* curl;
+
+    /* Read-ahead cache */
+    unsigned char* cache;
+    off_t cache_start;  /* file offset corresponding to cache[0] */
+    size_t cache_len;   /* valid bytes in cache */
 };
 
 struct _openslide_dir
@@ -74,10 +99,29 @@ struct _openslide_dir
     int done;
 };
 
+static void head_cache_entry_free(gpointer data) {
+    g_free(data);
+}
+
+static void init_head_cache(void) {
+    static gsize initialized = 0;
+    if (g_once_init_enter(&initialized)) {
+        g_mutex_init(&head_cache_mutex);
+        const char *ttl_env = g_getenv("OPENSLIDE_S3_HEAD_CACHE_TTL");
+        if (ttl_env) {
+            int v = atoi(ttl_env);
+            if (v >= 0) head_cache_ttl = v; /* 0 disables caching */
+        }
+        head_cache = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, head_cache_entry_free);
+        g_once_init_leave(&initialized, 1);
+    }
+}
+
 static void load_aws_creds(void) {
     if (!ACCESS_KEY)  ACCESS_KEY  = getenv("AWS_ACCESS_KEY_ID");
     if (!SECRET_KEY)  SECRET_KEY  = getenv("AWS_SECRET_ACCESS_KEY");
 }
+
 
 static void hex_encode(const unsigned char* in, size_t len, char* out)
 {
@@ -142,6 +186,37 @@ static void derive_sigv4_key(const char* secret, const char* date, const char* s
     hmac_sha256(k_region, 32, (unsigned char*)service, strlen(service), k_service);
     hmac_sha256(k_service, 32, (unsigned char*)"aws4_request", 12, out);
 }
+
+static void get_sigv4_key_cached(const char* date, unsigned char out[32])
+{
+    /* Cached signing key for a given date (YYYYMMDD). */
+    static unsigned char cached_signing_key[32];
+    static char cached_date[9] = {0};
+
+    static GMutex signing_key_mutex;
+    static gsize initialized = 0;
+
+    /* One-time mutex init */
+    if (g_once_init_enter(&initialized)) {
+        g_mutex_init(&signing_key_mutex);
+        g_once_init_leave(&initialized, 1);
+    }
+
+    g_mutex_lock(&signing_key_mutex);
+
+    if (cached_date[0] != '\0' && strcmp(cached_date, date) == 0) {
+        /* Same date: just reuse the cached key */
+        memcpy(out, cached_signing_key, 32);
+    } else {
+        /* New date: derive and cache */
+        derive_sigv4_key(SECRET_KEY, date, "s3", cached_signing_key);
+        memcpy(cached_date, date, 9);   /* includes terminating NUL */
+        memcpy(out, cached_signing_key, 32);
+    }
+
+    g_mutex_unlock(&signing_key_mutex);
+}
+
 
 static int uri_encode_path(const char* in, char* out, size_t outsz)
 {
@@ -273,6 +348,7 @@ static char* iso8601_now(char date8[9])
     date8[8] = '\0';
     return full;
 }
+
 
 static void trim_spaces(char* s)
 {
@@ -421,7 +497,7 @@ static struct curl_slist* sign_request(const char* method,
     snprintf(string_to_sign, (size_t)sts_needed + 1, "%s\n%s\n%s\n%s", algo, amz_date, scope, cr_hash);
 
     unsigned char signing_key[32];
-    derive_sigv4_key(SECRET_KEY, date8, "s3", signing_key);
+    get_sigv4_key_cached(date8, signing_key);
 
     unsigned char sig_bin[32];
     hmac_sha256(signing_key, 32, (unsigned char*)string_to_sign, strlen(string_to_sign), sig_bin);
@@ -459,8 +535,23 @@ static struct curl_slist* sign_request(const char* method,
 
 static int s3_head_size(struct _openslide_file* f, off_t* size)
 {
+    init_head_cache();
+    if (head_cache_ttl > 0) {
+        g_mutex_lock(&head_cache_mutex);
+        HeadCacheEntry *e = (HeadCacheEntry *) g_hash_table_lookup(head_cache, f->url);
+        time_t now = time(NULL);
+        if (e && (now - e->saved) < head_cache_ttl) {
+            *size = e->size;
+            g_mutex_unlock(&head_cache_mutex);
+            g_debug("S3 HEAD cache hit: url=%s size=%" PRId64, f->url, (int64_t)*size);
+            return 0;
+        }
+        g_mutex_unlock(&head_cache_mutex);
+    }
+    g_debug("S3 HEAD request: url=%s", f->url);
     struct curl_slist* hdrs = sign_request("HEAD", f->url, NULL, NULL);
     if (!hdrs) return 1;
+
 
     curl_easy_setopt(f->curl, CURLOPT_URL, f->url);
     curl_easy_setopt(f->curl, CURLOPT_NOBODY, 1L);
@@ -468,7 +559,6 @@ static int s3_head_size(struct _openslide_file* f, off_t* size)
     curl_easy_setopt(f->curl, CURLOPT_HEADERFUNCTION, header_cb);
     curl_easy_setopt(f->curl, CURLOPT_WRITEFUNCTION, NULL);
     curl_easy_setopt(f->curl, CURLOPT_WRITEDATA, NULL);
-
     CURLcode rc = curl_easy_perform(f->curl);
     long code = 0;
     curl_easy_getinfo(f->curl, CURLINFO_RESPONSE_CODE, &code);
@@ -498,6 +588,17 @@ static int s3_head_size(struct _openslide_file* f, off_t* size)
     {
         return 1;
     }
+    // fprintf(stderr, "S3 HEAD success: url=%s http=%ld size=%" PRId64, f->url, code, (int64_t)*size);
+
+    if (head_cache_ttl > 0) {
+        g_mutex_lock(&head_cache_mutex);
+        HeadCacheEntry *e = g_new(HeadCacheEntry, 1);
+        e->size = *size;
+        e->saved = time(NULL);
+        g_hash_table_replace(head_cache, g_strdup(f->url), e);
+        g_mutex_unlock(&head_cache_mutex);
+        g_debug("S3 HEAD cache store: url=%s size=%" PRId64, f->url, (int64_t)*size);
+    }
     return 0;
 }
 
@@ -507,6 +608,7 @@ static int s3_get_range_into(struct _openslide_file* f,
                              size_t buf_size,
                              size_t* out_len)
 {
+    // fprintf(stderr, "FREADAAAAAAAAAAD\n");
     *out_len = 0;
     if (!f || !f->curl || !out_buf || !buf_size) return 1;
 
@@ -544,7 +646,7 @@ struct _openslide_file* _openslide_fopen(const char* path, GError** err)
     char* url = build_https_url(path);
     if (!url)
     {
-        g_set_error(err, OPENSLIDE_ERROR, OPENSLIDE_ERROR_FAILED, "Couldn't open %s", path);
+        g_set_error(err, OPENSLIDE_ERROR, OPENSLIDE_ERROR_FAILED, "Couldnt open %s", path);
         return NULL;
     }
 
@@ -579,46 +681,108 @@ struct _openslide_file* _openslide_fopen(const char* path, GError** err)
     return f;
 }
 
-size_t _openslide_fread(struct _openslide_file* file, void* buf, size_t size, GError** err)
+size_t
+_openslide_fread(struct _openslide_file* file, void* buf, size_t size, GError** err)
 {
     if (!file || !buf)
     {
         g_set_error(err, OPENSLIDE_ERROR, OPENSLIDE_ERROR_FAILED, "Bad args");
         return 0;
     }
+
+    /* Don't read past EOF */
     off_t remaining = file->length - file->offset;
-    if (remaining <= 0) return 0;
-    if ((off_t)size > remaining) size = (size_t)remaining;
+    if (remaining <= 0)
+    {
+        return 0;
+    }
+    if ((off_t) size > remaining)
+    {
+        size = (size_t) remaining;
+    }
 
     unsigned char* out = buf;
     size_t total = 0;
-    int attempts = 0;
 
-    while (total < size && attempts < 3)
+    while (total < size)
     {
-        size_t want = size - total;
-        size_t got = 0;
-        if (s3_get_range_into(file,
-                              file->offset + (off_t)total,
-                              out + total,
-                              want,
-                              &got) != 0)
+        off_t cur_off = file->offset + (off_t) total;
+
+        /* Serve from cache if we already have this region */
+        if (file->cache &&
+            file->cache_len > 0 &&
+            cur_off >= file->cache_start &&
+            cur_off <  file->cache_start + (off_t) file->cache_len)
         {
-            attempts++;
+            size_t cache_off = (size_t) (cur_off - file->cache_start);
+            size_t can_copy  = file->cache_len - cache_off;
+            size_t need      = size - total;
+            if (can_copy > need)
+            {
+                can_copy = need;
+            }
+
+            memcpy(out + total, file->cache + cache_off, can_copy);
+            total += can_copy;
             continue;
         }
-        if (got == 0) break;
-        total += got;
+
+        /* Not in cache: fetch a new block aligned to S3_READAHEAD_BLOCK */
+        off_t block_start = (cur_off / S3_READAHEAD_BLOCK) * S3_READAHEAD_BLOCK;
+        size_t to_fetch   = S3_READAHEAD_BLOCK;
+        if (block_start + (off_t) to_fetch > file->length)
+        {
+            to_fetch = (size_t) (file->length - block_start);
+        }
+
+        /* Nothing more to read */
+        if (to_fetch == 0)
+        {
+            break;
+        }
+
+        if (!file->cache)
+        {
+            file->cache = g_malloc(S3_READAHEAD_BLOCK);
+        }
+
+        size_t got = 0;
+        int attempts = 0;
+        int rc = 0;
+
+        /* Retry the S3 range read a few times */
+        while (attempts < 3)
+        {
+            rc = s3_get_range_into(file, block_start, file->cache, to_fetch, &got);
+            if (rc == 0 && got > 0)
+            {
+                break;
+            }
+            attempts++;
+        }
+
+        if (rc != 0 || got == 0)
+        {
+            /* On total failure, report an error. If we already read something,
+             * let the caller see a short read instead.
+             */
+            if (total == 0 && err)
+            {
+                g_set_error(err, G_FILE_ERROR, G_FILE_ERROR_IO,
+                            "I/O error reading file %s", file->path);
+            }
+            break;
+        }
+
+        file->cache_start = block_start;
+        file->cache_len   = got;
+        /* loop will now copy from the cache */
     }
 
-    if (total == 0 && err)
-    {
-        g_set_error(err, G_FILE_ERROR, G_FILE_ERROR_IO,
-                    "I/O error reading file %s", file->path);
-    }
-    file->offset += (off_t)total;
+    file->offset += (off_t) total;
     return total;
 }
+
 
 bool _openslide_fread_exact(struct _openslide_file* file, void* buf, size_t size, GError** err)
 {
@@ -685,10 +849,12 @@ void _openslide_fclose(struct _openslide_file* file)
 {
     if (!file) return;
     if (file->curl) curl_easy_cleanup(file->curl);
+    g_free(file->cache);
     g_free(file->path);
     g_free(file->url);
     g_free(file);
 }
+
 
 bool _openslide_fexists(const char* path, GError** err)
 {
@@ -991,7 +1157,7 @@ return f;
 struct _openslide_file* _openslide_fopen(const char* path, GError** err)
 {
     g_autoptr(FILE)
-    f = do_fopen(path, "rb" FOPEN_CLOEXEC_FLAG, err);
+    f = do_fopen(path, "rb", err);
     if (f == NULL)
     {
         return NULL;
