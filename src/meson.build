@@ -76,6 +76,7 @@ openslide_sources = [
   'openslide-decode-xml.c',
   'openslide-error.c',
   'openslide-file.c',
+  'openslide-file-s3.c',
   'openslide-grid.c',
   'openslide-hash.c',
   'openslide-image.c',
@@ -100,7 +101,16 @@ openslide_sources = [
 s3_c_args = []
 s3_deps = []
 if get_option('s3')
+  # When s3 option is enabled, S3 macro is defined, which disables S3 backend code
   s3_c_args += ['-DS3']
+  # In this case, we use filesystem, so we may still need curl for other purposes
+  s3_deps += [
+    dependency('libcurl', required : true),
+    dependency('openssl', required : true),
+  ]
+else
+  # When s3 option is disabled, S3 macro is NOT defined, which enables S3 backend code
+  # In this case, we definitely need curl and openssl
   s3_deps += [
     dependency('libcurl', required : true),
     dependency('openssl', required : true),
