@@ -34,7 +34,6 @@
 #include <glib.h>
 #include <stdlib.h>
 
-#include "config.h"
 #include "openslide-private.h"
 #include "openslide-file-s3.h"
 
@@ -97,11 +96,32 @@ typedef struct
     char* value;
 } H;
 
+/**
+ * Free function for entries in the S3 HEAD metadata cache.
+ *
+ * This is registered as the value destroy notifier for the
+ * `head_cache` hash table and simply frees the `HeadCacheEntry`
+ * structure allocated for each cached URL.
+ *
+ * @param data Pointer to a `HeadCacheEntry` previously allocated
+ *             with `g_new()` / `g_new0()`.
+ */
 static void head_cache_entry_free(gpointer data)
 {
     g_free(data);
 }
 
+/**
+ * Initialize the S3 HEAD metadata cache.
+ *
+ * Sets up the global `head_cache` hash table and associated
+ * mutex on first use, and reads the optional
+ * `OPENSLIDE_S3_HEAD_CACHE_TTL` environment variable to determine
+ * how long HEAD results are cached.
+ *
+ * This function is thread-safe and may be called multiple times;
+ * initialization is performed only once.
+ */
 static void init_head_cache(void)
 {
     static gsize initialized = 0;
@@ -119,6 +139,19 @@ static void init_head_cache(void)
     }
 }
 
+/**
+ * Load S3 credentials and configuration from the environment.
+ *
+ * On first call, this also performs a thread-safe global
+ * initialization of libcurl. Subsequent calls are cheap and
+ * simply ensure that the global configuration variables
+ * (region, endpoint, bucket, access key, etc.) are populated
+ * from the `S3_*` environment variables.
+ *
+ * This function does not report errors directly; missing or
+ * invalid configuration is detected later by callers such as
+ * `build_https_url()` and `sign_request()`.
+ */
 static void load_s3_creds(void)
 {
     static gsize curl_initialized = 0;
@@ -143,6 +176,14 @@ static void load_s3_creds(void)
     if (!USE_VIRTUAL_HOST) USE_VIRTUAL_HOST = getenv("S3_USE_VIRTUAL_HOST") != NULL;
 }
 
+/**
+ * Convert binary data to a lower-case hexadecimal string.
+ *
+ * @param in  Pointer to the input buffer.
+ * @param len Number of bytes in @param in to encode.
+ * @param out Output buffer, which must have space for at least
+ *            `2 * len + 1` bytes including the terminating NUL.
+ */
 static void hex_encode(const unsigned char* in, size_t len, char* out)
 {
     static const char* h = "0123456789abcdef";
@@ -154,6 +195,18 @@ static void hex_encode(const unsigned char* in, size_t len, char* out)
     out[2 * len] = '\0';
 }
 
+/**
+ * Compute the SHA-256 digest of a buffer and return it as hex.
+ *
+ * The function is implemented using either the legacy OpenSSL
+ * SHA-256 API or the EVP API depending on the OpenSSL version.
+ *
+ * @param data Pointer to the input buffer.
+ * @param len  Size of the input buffer in bytes.
+ * @param out  Output buffer for the hexadecimal digest. Must be
+ *             at least 65 bytes long to hold 64 hex digits plus
+ *             terminating NUL.
+ */
 static void sha256_hex(const unsigned char* data, size_t len, char out[65])
 {
 #if OPENSSL_VERSION_NUMBER >= 0x30000000L
@@ -186,6 +239,19 @@ static void sha256_hex(const unsigned char* data, size_t len, char out[65])
 #endif
 }
 
+/**
+ * Compute an HMAC-SHA256 digest.
+ *
+ * This helper wraps OpenSSL's `HMAC()` function and writes the
+ * first 32 bytes of the result into @param out.
+ *
+ *
+ * @param key     HMAC key buffer.
+ * @param keylen  Length of @p key in bytes.
+ * @param data    Input data buffer.
+ * @param datalen Length of @p data in bytes.
+ * @param out     Output buffer for the 32-byte HMAC result.
+ */
 static void hmac_sha256(const unsigned char* key, size_t keylen,
                         const unsigned char* data, size_t datalen,
                         unsigned char out[32])
@@ -195,6 +261,19 @@ static void hmac_sha256(const unsigned char* key, size_t keylen,
     if (res) memcpy(out, res, 32);
 }
 
+/**
+ * Derive an AWS Signature Version 4 signing key.
+ *
+ * Given the secret access key, an 8-character date string
+ * (`YYYYMMDD`), and a service name (typically "s3"), this
+ * function computes the derived signing key for use with
+ * SigV4 request signing.
+ *
+ * @param secret  AWS secret access key.
+ * @param date    Date string in `YYYYMMDD` form.
+ * @param service AWS service name (e.g. "s3").
+ * @param out     Output buffer for the 32-byte signing key.
+ */
 static void derive_sigv4_key(const char* secret, const char* date, const char* service,
                              unsigned char out[32])
 {
@@ -207,6 +286,18 @@ static void derive_sigv4_key(const char* secret, const char* date, const char* s
     hmac_sha256(k_service, 32, (unsigned char*)"aws4_request", 12, out);
 }
 
+/**
+ * Get (and cache) the SigV4 signing key for a particular date.
+ *
+ * The key is derived from the global S3 configuration and cached
+ * per `YYYYMMDD` date. Calls for the same date reuse the cached
+ * key, avoiding repeated HMAC computations.
+ *
+ * This function is thread-safe.
+ *
+ * @param date Date string in `YYYYMMDD` form.
+ * @param out  Output buffer for the 32-byte signing key.
+ */
 static void get_sigv4_key(const char* date, unsigned char out[32])
 {
     /* Cached signing key for a given date (YYYYMMDD). */
@@ -238,6 +329,18 @@ static void get_sigv4_key(const char* date, unsigned char out[32])
     g_mutex_unlock(&signing_key_mutex);
 }
 
+/**
+ * URI-encode an S3 object key for the path component of a URL.
+ *
+ * Path separators ('/') are preserved, while all other characters
+ * outside the unreserved set are percent-encoded.
+ *
+ * @param in     NUL-terminated input path string.
+ * @param out    Output buffer which receives the encoded path.
+ * @param outsz  Size of the output buffer in bytes.
+ *
+ * @return 1 on success, 0 if the output buffer is too small.
+ */
 static int uri_encode_path(const char* in, char* out, size_t outsz)
 {
     size_t o = 0;
@@ -270,6 +373,23 @@ static int uri_encode_path(const char* in, char* out, size_t outsz)
     return 1;
 }
 
+/**
+ * Build an HTTPS URL for an S3 object under the configured bucket.
+ *
+ * The URL is constructed using the global S3 configuration loaded
+ * by `load_s3_creds()`. Depending on `S3_USE_VIRTUAL_HOST`, the
+ * bucket is either encoded in the hostname or in the path.
+ *
+ * The returned string must be freed with `free()` or `g_free()` by
+ * the caller.
+ *
+ * @param path Object key (path within the bucket), without a
+ *             leading slash.
+ *
+ * @return Newly-allocated HTTPS URL string on success, or NULL if
+ *         configuration is missing/invalid or memory allocation
+ *         fails.
+ */
 char* build_https_url(const char* path)
 {
     load_s3_creds();
@@ -305,6 +425,14 @@ char* build_https_url(const char* path)
     return url;
 }
 
+/**
+ * Extract the path portion (including leading slash) from an HTTPS URL.
+ *
+ * @param https_url Full HTTPS URL.
+ *
+ * @return Newly-allocated string containing the path component, or
+ *         NULL if the URL does not contain a scheme separator.
+ */
 static char* dup_path_only(const char* https_url)
 {
     const char* p = strstr(https_url, "://");
@@ -315,6 +443,19 @@ static char* dup_path_only(const char* https_url)
     return strdup(slash);
 }
 
+/**
+ * libcurl write callback that appends data into a fixed-size buffer.
+ *
+ * Data is copied into the `MemBufCtx` until the buffer is full;
+ * any excess bytes from libcurl are silently discarded.
+ *
+ * @param ptr   Pointer to the received data.
+ * @param size  Size of each data element.
+ * @param nmemb Number of elements pointed to by @p ptr.
+ * @param ud    User data; must point to a `MemBufCtx` structure.
+ *
+ * @return Number of bytes actually taken from @p ptr.
+ */
 static size_t write_cb_mem(const char* ptr, size_t size, size_t nmemb, void* ud)
 {
     size_t n = size * nmemb;
@@ -326,6 +467,21 @@ static size_t write_cb_mem(const char* ptr, size_t size, size_t nmemb, void* ud)
     return n;
 }
 
+/**
+ * libcurl header callback used to process response headers.
+ *
+ * Currently this callback only looks for the `Date:` header and
+ * parses it into a normalized GMT format. The result is not stored
+ * globally; the callback primarily exists to enforce a predictable
+ * header parsing pathway.
+ *
+ * @param buffer Pointer to the received header line.
+ * @param size   Size of each header element.
+ * @param nitems Number of elements pointed to by @p buffer.
+ * @param ud     Unused user data pointer.
+ *
+ * @return The number of bytes in the header line.
+ */
 static size_t header_cb(const char* buffer, size_t size, size_t nitems, const void* ud)
 {
     (void)ud;
@@ -347,6 +503,21 @@ static size_t header_cb(const char* buffer, size_t size, size_t nitems, const vo
     return len;
 }
 
+/**
+ * Get the current time in ISO 8601 basic format.
+ *
+ * The function writes the date component (`YYYYMMDD`) into
+ * @p date8 and returns a newly-allocated string containing the
+ * full timestamp (`YYYYMMDDThhmmssZ`).
+ *
+ * The returned string must be freed by the caller.
+ *
+ * @param date8 Output buffer of at least 9 bytes which receives
+ *              the 8-character date plus terminating NUL.
+ *
+ * @return Newly-allocated timestamp string on success, or NULL on
+ *         allocation failure.
+ */
 static char* iso8601_now(char date8[9])
 {
     time_t t = time(NULL);
@@ -364,6 +535,14 @@ static char* iso8601_now(char date8[9])
     return full;
 }
 
+/**
+ * Normalize whitespace within a header value.
+ *
+ * Leading whitespace is removed, runs of internal whitespace are
+ * collapsed to single spaces, and any trailing space is stripped.
+ *
+ * @param s Modifiable NUL-terminated string to be normalized.
+ */
 static void trim_spaces(char* s)
 {
     while (*s && isspace((unsigned char)*s)) memmove(s, s + 1, strlen(s));
@@ -383,6 +562,20 @@ static void trim_spaces(char* s)
     if (w > 0 && s[w - 1] == ' ') s[w - 1] = '\0';
 }
 
+/**
+ * Append a header name/value pair to a dynamic array.
+ *
+ * The header name and value strings are duplicated and stored in
+ * the array pointed to by @p hs. The array is grown with
+ * `g_realloc()` as needed.
+ *
+ * @param hs      Pointer to the header array pointer.
+ * @param hcount  Pointer to the current number of headers stored.
+ * @param n       Header name.
+ * @param v       Header value.
+ *
+ * @return true on success, false on out-of-memory.
+ */
 static bool push_header(H** hs, size_t* hcount, const char* n, const char* v)
 {
     H* temp = g_realloc(*hs, (*hcount + 1) * sizeof(H));
@@ -398,6 +591,28 @@ static bool push_header(H** hs, size_t* hcount, const char* n, const char* v)
     return true;
 }
 
+/**
+ * Construct AWS SigV4 authorization headers for an HTTP request.
+ *
+ * This helper signs a request to the configured S3 endpoint using
+ * the current AWS credentials and returns a libcurl header list
+ * containing the `Authorization` header and all headers that were
+ * included in the canonical request.
+ *
+ * The returned list must be freed with `curl_slist_free_all()` by
+ * the caller.
+ *
+ * @param method              HTTP method (e.g. "GET", "HEAD").
+ * @param https_url           Full HTTPS URL of the request.
+ * @param range_opt           Optional `Range` header value, or
+ *                            NULL if no range is requested.
+ * @param canonical_query_opt Optional canonical query string as
+ *                            used in SigV4 canonical requests, or
+ *                            NULL if there is no query component.
+ *
+ * @return Newly-allocated curl header list on success, or NULL if
+ *         credentials are missing or memory allocation fails.
+ */
 static struct curl_slist* sign_request(const char* method,
                                        const char* https_url,
                                        const char* range_opt,
@@ -414,7 +629,7 @@ static struct curl_slist* sign_request(const char* method,
     char* amz_date = iso8601_now(date8);
     if (!amz_date) return NULL;
     char* path = dup_path_only(https_url);
-    if (!amz_date)
+    if (!path)
     {
         free(amz_date);
         return NULL;
@@ -544,6 +759,20 @@ static struct curl_slist* sign_request(const char* method,
     return out;
 }
 
+/**
+ * Issue an HTTP HEAD request against an S3 object to determine size.
+ *
+ * The function may cache successful results in an in-memory hash
+ * table to avoid repeated network calls. Cached entries honor the
+ * TTL configured by `OPENSLIDE_S3_HEAD_CACHE_TTL`.
+ *
+ * @param f    OpenSlide S3-backed file handle.
+ * @param size Output location for the object size in bytes on
+ *             success.
+ *
+ * @return 0 on success, non-zero on error (including network or
+ *         protocol failures).
+ */
 int s3_head_size(struct _openslide_file* f, off_t* size)
 {
     init_head_cache();
@@ -615,6 +844,22 @@ int s3_head_size(struct _openslide_file* f, off_t* size)
     return 0;
 }
 
+/**
+ * Fetch a byte range from an S3 object into a caller-provided buffer.
+ *
+ * A signed `GET` request with a `Range` header is issued via libcurl
+ * and the received data is written into @p out_buf.
+ *
+ * @param f        OpenSlide S3-backed file handle.
+ * @param offset   Starting byte offset within the object.
+ * @param out_buf  Destination buffer that will receive up to
+ *                 @p buf_size bytes.
+ * @param buf_size Capacity of @p out_buf in bytes.
+ * @param out_len  Output location that receives the number of
+ *                 bytes actually read on success.
+ *
+ * @return 0 on success, non-zero on error.
+ */
 int s3_get_range_into(struct _openslide_file* f,
                       off_t offset,
                       unsigned char* out_buf,
@@ -653,6 +898,17 @@ int s3_get_range_into(struct _openslide_file* f,
     return 0;
 }
 
+/**
+ * URI-encode a query-string component.
+ *
+ * All characters outside the unreserved set are percent-encoded.
+ *
+ * @param in     NUL-terminated input string.
+ * @param out    Output buffer that receives the encoded form.
+ * @param outsz  Size of the output buffer in bytes.
+ *
+ * @return 1 on success, 0 if the output buffer is too small.
+ */
 static int uri_encode_query(const char* in, char* out, size_t outsz)
 {
     static const char* h = "0123456789ABCDEF";
@@ -681,6 +937,20 @@ static int uri_encode_query(const char* in, char* out, size_t outsz)
     return 1;
 }
 
+/**
+ * Convert a full S3 key into a directory-style relative entry.
+ *
+ * The function strips the requested @p prefix, removes any
+ * trailing slash used as a directory marker, and returns only the
+ * first path component, similar to how a directory listing behaves.
+ *
+ * @param full   Full key as returned in the S3 XML listing.
+ * @param prefix Optional prefix that was used in the list request.
+ *
+ * @return Newly-allocated relative entry name, or NULL if the key
+ *         does not fall under the prefix or corresponds to the
+ *         prefix marker itself.
+ */
 static char* make_relative_entry(const char* full, const char* prefix)
 {
     const char* base = prefix ? prefix : "";
@@ -758,6 +1028,27 @@ static bool append_entry_to_array(char* entry, char*** keys, size_t* n, size_t* 
     return true;
 }
 
+/**
+ * Perform a single S3 ListObjectsV2 request and parse the results.
+ *
+ * This helper issues a signed `GET` request against the configured
+ * bucket, using @p prefix and a delimiter of `/` to emulate a
+ * directory-like listing. Both object keys and common prefixes are
+ * converted into relative entry names.
+ *
+ * The returned array and each of its elements must be freed by the
+ * caller using `g_free()`.
+ *
+ * @param prefix   Optional object key prefix to list under. May be
+ *                 NULL to list from the bucket root.
+ * @param out_keys Output location for a newly-allocated array of
+ *                 entry names.
+ * @param out_n    Output location for the number of entries in
+ *                 @p out_keys.
+ * @param err      Return location for a `GError` on failure.
+ *
+ * @return 0 on success, non-zero on error.
+ */
 int s3_list_objects_once(const char* prefix,
                          char*** out_keys,
                          size_t* out_n,

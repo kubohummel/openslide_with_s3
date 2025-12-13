@@ -52,6 +52,12 @@ struct _openslide_dir
     char* path;
 };
 
+/**
+ * Wrapper around fclose() so it can be used with G_DEFINE_AUTOPTR_CLEANUP_FUNC.
+ *
+ * This function should not be called directly; instead, use g_autoptr(FILE)
+ * variables which will be cleaned up automatically.
+ */
 static void wrap_fclose(FILE* fp)
 {
     fclose(fp); // ci-allow
@@ -61,6 +67,13 @@ G_DEFINE_AUTOPTR_CLEANUP_FUNC(FILE, wrap_fclose)
 
 static void io_error(GError** err, const char* fmt, ...) G_GNUC_PRINTF(2, 3);
 
+/**
+ * Set a GError describing the current errno as a file I/O error.
+ *
+ * The formatted message becomes the human-readable part of the error,
+ * and the errno at the time of the call is converted to a G_FILE_ERROR
+ * code.
+ */
 static void io_error(GError** err, const char* fmt, ...)
 {
     int my_errno = errno;
@@ -68,51 +81,66 @@ static void io_error(GError** err, const char* fmt, ...)
 
     va_start(ap, fmt);
     g_autofree
-        char* msg = g_strdup_vprintf(fmt, ap);
+    char* msg = g_strdup_vprintf(fmt, ap);
     g_set_error(err, G_FILE_ERROR, g_file_error_from_errno(my_errno),
                 "%s: %s", msg, g_strerror(my_errno));
     va_end(ap);
 }
 
+/**
+ * Platform-aware fopen() wrapper.
+ *
+ * On Windows, converts the UTF-8 path and mode to UTF-16 and calls _wfopen().
+ * On POSIX systems, calls fopen() directly.
+ *
+ * On failure, a GError is returned describing the problem.
+ */
 static FILE* do_fopen(const char* path, const char* mode, GError** err)
 {
     FILE* f;
 
 #ifdef _WIN32
     g_autofree wchar_t* path16 =
-        (wchar_t*)g_utf8_to_utf16(path, -1, NULL, NULL, err);
-    if (path16 == NULL)
-    {
+    (wchar_t*)g_utf8_to_utf16(path, -1, NULL, NULL, err);
+    if (path16== NULL) {
         g_prefix_error(err, "Couldn't open %s: ", path);
         return NULL;
     }
     g_autofree wchar_t* mode16 =
-        (wchar_t*)g_utf8_to_utf16(mode, -1, NULL, NULL, err);
-    if (mode16 == NULL)
-    {
+    (wchar_t*)g_utf8_to_utf16(mode, -1, NULL, NULL, err);
+    if (mode16== NULL) {
         g_prefix_error(err, "Bad file mode %s: ", mode);
         return NULL;
     }
-    f = _wfopen(path16, mode16);
-    if (f == NULL)
-    {
+f = _wfopen(path16, mode16);
+    if (f== NULL) {
         io_error(err, "Couldn't open %s", path);
     }
 #else
-    f = fopen(path, mode); // ci-allow
-    if (f == NULL)
-    {
+f = fopen(path, mode); // ci-allow
+    if (f== NULL) {
         io_error(err, "Couldn't open %s", path);
     }
 #endif
 
-    return f;
+return f;
 }
 
+/**
+ * Open a filesystem-backed file for reading and wrap it in an _openslide_file.
+ *
+ * The returned object owns the FILE* and the duplicated path string and must
+ * be closed with _openslide_fclose().
+ *
+ * @param path Filesystem path to open.
+ * @param err  Optional return location for a GError describing any failure.
+ *
+ * @return Newly allocated _openslide_file on success, or NULL on error.
+ */
 struct _openslide_file* _openslide_fopen(const char* path, GError** err)
 {
     g_autoptr(FILE)
-        f = do_fopen(path, "rb", err);
+    f = do_fopen(path, "rb", err);
     if (f == NULL)
     {
         return NULL;
@@ -120,35 +148,43 @@ struct _openslide_file* _openslide_fopen(const char* path, GError** err)
 
     /* Unnecessary if FOPEN_CLOEXEC_FLAG is non-empty, but compile-checked */
 #ifndef _WIN32
-    if (!FOPEN_CLOEXEC_FLAG[0])
-    {
+if (!FOPEN_CLOEXEC_FLAG[0]) {
         int fd = fileno(f);
-        if (fd == -1)
-        {
+        if (fd == -1) {
             io_error(err, "Couldn't fileno() %s", path);
             return NULL;
         }
         long flags = fcntl(fd, F_GETFD);
-        if (flags == -1)
-        {
+        if (flags == -1) {
             io_error(err, "Couldn't F_GETFD %s", path);
             return NULL;
         }
-        if (fcntl(fd, F_SETFD, flags | FD_CLOEXEC))
-        {
+        if (fcntl(fd, F_SETFD, flags | FD_CLOEXEC)) {
             io_error(err, "Couldn't F_SETFD %s", path);
             return NULL;
         }
     }
 #endif
 
-    struct _openslide_file* file = g_new0(struct _openslide_file, 1);
-    file->fp = g_steal_pointer(&f);
-    file->path = g_strdup(path);
+struct _openslide_file* file = g_new0(struct _openslide_file, 1);
+file->fp = g_steal_pointer(&f);
+file->path = g_strdup(path);
     return file;
 }
 
-// returns 0/NULL on EOF and 0/non-NULL on I/O error
+/**
+ * Read up to @size bytes from the underlying FILE*.
+ *
+ * This function may return fewer than @size bytes on EOF. If zero bytes are
+ * read and ferror() is set, a G_FILE_ERROR is reported via @err.
+ *
+ * @param file File object to read from.
+ * @param buf  Destination buffer that will receive the data.
+ * @param size Maximum number of bytes to read into @p buf.
+ * @param err  Optional return location for a GError on I/O failure.
+ *
+ * @return The number of bytes actually read (0 on EOF or I/O error).
+ */
 size_t _openslide_fread(struct _openslide_file* file, void* buf, size_t size,
                         GError** err)
 {
@@ -171,6 +207,19 @@ size_t _openslide_fread(struct _openslide_file* file, void* buf, size_t size,
     return total;
 }
 
+/**
+ * Read exactly @size bytes from the file or fail.
+ *
+ * On success, fills @buf completely and returns true. On EOF or I/O error,
+ * returns false and reports a suitable error via @err.
+ *
+ * @param file File object to read from.
+ * @param buf  Destination buffer that must be at least @p size bytes long.
+ * @param size Number of bytes that must be read.
+ * @param err  Optional return location for a GError.
+ *
+ * @return true on success, false if EOF or I/O error occurs.
+ */
 bool _openslide_fread_exact(struct _openslide_file* file,
                             void* buf, size_t size, GError** err)
 {
@@ -184,13 +233,25 @@ bool _openslide_fread_exact(struct _openslide_file* file,
     else if (count < size)
     {
         g_set_error(err, OPENSLIDE_ERROR, OPENSLIDE_ERROR_FAILED,
-                    "Short read of file %s: %"PRIu64" < %"PRIu64,
+                    "Short read of file %s: %" PRIu64 " < %" PRIu64,
                     file->path, (uint64_t)count, (uint64_t)size);
         return false;
     }
     return true;
 }
 
+/**
+ * Seek within a filesystem-backed file.
+ *
+ * Wraps fseeko() and reports any failures via @err.
+ *
+ * @param file   File object to seek within.
+ * @param offset Offset value interpreted according to @p whence.
+ * @param whence One of SEEK_SET, SEEK_CUR, or SEEK_END.
+ * @param err    Optional return location for a GError.
+ *
+ * @return true on success, false on failure.
+ */
 bool _openslide_fseek(struct _openslide_file* file, off_t offset, int whence,
                       GError** err)
 {
@@ -203,6 +264,14 @@ bool _openslide_fseek(struct _openslide_file* file, off_t offset, int whence,
     return true;
 }
 
+/**
+ * Return the current file offset using ftello().
+ *
+ * @param file File object to query.
+ * @param err  Optional return location for a GError on failure.
+ *
+ * @return Current offset on success, or -1 on error.
+ */
 off_t _openslide_ftell(struct _openslide_file* file, GError** err)
 {
     off_t ret = ftello(file->fp); // ci-allow
@@ -213,6 +282,17 @@ off_t _openslide_ftell(struct _openslide_file* file, GError** err)
     return ret;
 }
 
+/**
+ * Compute the total size of a filesystem-backed file.
+ *
+ * This helper seeks to the end of the file and back to the original
+ * position, returning the size in bytes.
+ *
+ * @param file File object whose size to compute.
+ * @param err  Optional return location for a GError on failure.
+ *
+ * @return Size of the file in bytes, or -1 on error.
+ */
 off_t _openslide_fsize(struct _openslide_file* file, GError** err)
 {
     off_t orig = _openslide_ftell(file, err);
@@ -240,6 +320,11 @@ off_t _openslide_fsize(struct _openslide_file* file, GError** err)
     return ret;
 }
 
+/**
+ * Close a filesystem-backed _openslide_file and release all resources.
+ *
+ * @param file File object to close (may be NULL).
+ */
 void _openslide_fclose(struct _openslide_file* file)
 {
     fclose(file->fp); // ci-allow
@@ -247,15 +332,37 @@ void _openslide_fclose(struct _openslide_file* file)
     g_free(file);
 }
 
+/**
+ * Check whether a path exists on the local filesystem.
+ *
+ * This is a simple wrapper around g_file_test().
+ *
+ * @param path Filesystem path to test.
+ * @param err  Unused error parameter (present for API symmetry).
+ *
+ * @return true if the path exists, false otherwise.
+ */
 bool _openslide_fexists(const char* path, GError** err G_GNUC_UNUSED)
 {
     return g_file_test(path, G_FILE_TEST_EXISTS); // ci-allow
 }
 
+/**
+ * Open a directory for iteration using GDir.
+ *
+ * On success, returns a newly allocated _openslide_dir, which must be
+ * closed with _openslide_dir_close(). On failure, returns NULL and sets
+ * @err.
+ *
+ * @param dirname Filesystem directory path to open.
+ * @param err     Optional return location for a GError on failure.
+ *
+ * @return Newly allocated _openslide_dir on success, or NULL on error.
+ */
 struct _openslide_dir* _openslide_dir_open(const char* dirname, GError** err)
 {
     g_autoptr(_openslide_dir)
-        d = g_new0(struct _openslide_dir, 1);
+    d = g_new0(struct _openslide_dir, 1);
     d->dir = g_dir_open(dirname, 0, err);
     if (!d->dir)
     {
@@ -265,6 +372,18 @@ struct _openslide_dir* _openslide_dir_open(const char* dirname, GError** err)
     return g_steal_pointer(&d);
 }
 
+/**
+ * Read the next entry name from an open directory.
+ *
+ * On success, returns a pointer to an internal string owned by GDir.
+ * Returns NULL on end-of-directory. If a read error occurs, @err is set
+ * with details.
+ *
+ * @param d   Directory iterator returned by _openslide_dir_open().
+ * @param err Optional return location for a GError on failure.
+ *
+ * @return Entry name, or NULL on end-of-directory or error.
+ */
 const char* _openslide_dir_next(struct _openslide_dir* d, GError** err)
 {
     errno = 0;
@@ -276,6 +395,11 @@ const char* _openslide_dir_next(struct _openslide_dir* d, GError** err)
     return ret;
 }
 
+/**
+ * Close a directory iterator and free all associated resources.
+ *
+ * @param d Directory iterator to close (may be NULL).
+ */
 void _openslide_dir_close(struct _openslide_dir* d)
 {
     if (d->dir)
@@ -321,6 +445,18 @@ struct _openslide_dir
 /* S3 helper functions declared in openslide-file-s3.c */
 #include "openslide-file-s3.h"
 
+/**
+ * Open an S3-backed file through the helper routines in openslide-file-s3.c.
+ *
+ * The path is interpreted as an object key within the configured bucket.
+ * This function builds the HTTPS URL, initializes a CURL handle, and issues
+ * a HEAD request to discover the object size.
+ *
+ * @param path S3 object key (path within the bucket).
+ * @param err  Optional return location for a GError on failure.
+ *
+ * @return Newly allocated _openslide_file on success, or NULL on error.
+ */
 _openslide_file* _openslide_fopen(const char* path, GError** err)
 {
     char* url = build_https_url(path);
@@ -331,8 +467,7 @@ _openslide_file* _openslide_fopen(const char* path, GError** err)
         return NULL;
     }
 
-    struct
-    _openslide_file* f = g_new0(struct _openslide_file, 1);
+    struct _openslide_file* f = g_new0(struct _openslide_file, 1);
     f->path = g_strdup(path);
     f->url = url;
     f->offset = 0;
@@ -348,23 +483,36 @@ _openslide_file* _openslide_fopen(const char* path, GError** err)
     curl_easy_setopt(f->curl, CURLOPT_FOLLOWLOCATION, 1L);
     curl_easy_setopt(f->curl, CURLOPT_TCP_KEEPALIVE, 1L);
 #if LIBCURL_VERSION_NUM >= 0x073400
-curl_easy_setopt(f->curl, CURLOPT_HTTP_VERSION, CURL_HTTP_VERSION_2TLS);
+    curl_easy_setopt(f->curl, CURLOPT_HTTP_VERSION, CURL_HTTP_VERSION_2TLS);
 #endif
-curl_easy_setopt(f->curl, CURLOPT_NOPROGRESS, 1L);
+    curl_easy_setopt(f->curl, CURLOPT_NOPROGRESS, 1L);
 
-off_t size = -1;
-    if (s3_head_size(f, &size)!= 0)
+    off_t size = -1;
+    if (s3_head_size(f, &size) != 0)
     {
         g_set_error(err, OPENSLIDE_ERROR, OPENSLIDE_ERROR_FAILED, "Couldn't open %s", path);
         _openslide_fclose(f);
         return NULL;
     }
-f->length = size;
+    f->length = size;
     return f;
 }
 
-size_t
-_openslide_fread(_openslide_file* file, void* buf, size_t size, GError** err)
+/**
+ * Read data from an S3-backed file with a simple read-ahead cache.
+ *
+ * This function never reads past EOF and may return fewer than @size bytes
+ * if the end of the object is reached. On I/O errors, @err is set for the
+ * first failed read attempt.
+ *
+ * @param file S3-backed file object.
+ * @param buf  Destination buffer for the data.
+ * @param size Maximum number of bytes to read.
+ * @param err  Optional return location for a GError.
+ *
+ * @return Number of bytes actually read (0 on EOF or I/O error).
+ */
+size_t _openslide_fread(_openslide_file* file, void* buf, size_t size, GError** err)
 {
     if (!file || !buf)
     {
@@ -474,7 +622,19 @@ _openslide_fread(_openslide_file* file, void* buf, size_t size, GError** err)
     return total;
 }
 
-
+/**
+ * Read exactly @size bytes from an S3-backed file or fail.
+ *
+ * Behaves like the filesystem-backed _openslide_fread_exact(): either fills
+ * the buffer completely and returns true, or sets @err and returns false.
+ *
+ * @param file S3-backed file object.
+ * @param buf  Destination buffer; must be at least @p size bytes.
+ * @param size Number of bytes that must be read.
+ * @param err  Optional return location for a GError.
+ *
+ * @return true on success, false on short read or error.
+ */
 bool _openslide_fread_exact(_openslide_file* file, void* buf, size_t size, GError** err)
 {
     GError* tmp_err = NULL;
@@ -487,13 +647,26 @@ bool _openslide_fread_exact(_openslide_file* file, void* buf, size_t size, GErro
     if (count < size)
     {
         g_set_error(err, OPENSLIDE_ERROR, OPENSLIDE_ERROR_FAILED,
-                    "Short read of file %s: %"PRIu64" < %"PRIu64,
+                    "Short read of file %s: %" PRIu64 " < %" PRIu64,
                     file->path, (uint64_t)count, (uint64_t)size);
         return false;
     }
     return true;
 }
 
+/**
+ * Adjust the logical offset in an S3-backed file.
+ *
+ * This is a purely logical seek implemented in terms of the known file
+ * length and current offset; no network I/O is performed here.
+ *
+ * @param file   S3-backed file object.
+ * @param offset Offset value interpreted according to @p whence.
+ * @param whence One of SEEK_SET, SEEK_CUR, or SEEK_END.
+ * @param err    Optional return location for a GError.
+ *
+ * @return true on success, false on invalid arguments or range.
+ */
 bool _openslide_fseek(_openslide_file* file,
                       off_t offset,
                       int whence,
@@ -539,6 +712,14 @@ bool _openslide_fseek(_openslide_file* file,
     return true;
 }
 
+/**
+ * Return the current logical offset within an S3-backed file.
+ *
+ * @param file S3-backed file object.
+ * @param err  Optional return location for a GError on failure.
+ *
+ * @return Current offset, or -1 on error.
+ */
 off_t _openslide_ftell(_openslide_file* file, GError** err)
 {
     if (!file)
@@ -549,6 +730,14 @@ off_t _openslide_ftell(_openslide_file* file, GError** err)
     return file->offset;
 }
 
+/**
+ * Return the size of an S3-backed file in bytes.
+ *
+ * @param file S3-backed file object.
+ * @param err  Optional return location for a GError on failure.
+ *
+ * @return File size in bytes, or -1 on error.
+ */
 off_t _openslide_fsize(_openslide_file* file, GError** err)
 {
     if (!file)
@@ -559,6 +748,11 @@ off_t _openslide_fsize(_openslide_file* file, GError** err)
     return file->length;
 }
 
+/**
+ * Close an S3-backed file and free all associated resources.
+ *
+ * @param file S3-backed file object to close (may be NULL).
+ */
 void _openslide_fclose(_openslide_file* file)
 {
     if (!file) return;
@@ -569,7 +763,17 @@ void _openslide_fclose(_openslide_file* file)
     g_free(file);
 }
 
-
+/**
+ * Check for existence of an S3 object corresponding to @path.
+ *
+ * This builds the S3 URL, performs a HEAD request via s3_head_size(), and
+ * returns true if the object is reachable.
+ *
+ * @param path S3 object key to test.
+ * @param err  Optional return location for a GError on failure.
+ *
+ * @return true if the object exists and is reachable, false otherwise.
+ */
 bool _openslide_fexists(const char* path, GError** err)
 {
     char* url = build_https_url(path);
@@ -606,6 +810,18 @@ bool _openslide_fexists(const char* path, GError** err)
     return rc == 0;
 }
 
+/**
+ * Open an S3-backed "directory" by listing objects under a common prefix.
+ *
+ * This helper transforms a filesystem-style directory name into an S3 prefix,
+ * ensures it ends with '/', and then calls s3_list_objects_once() to obtain
+ * the initial set of entries.
+ *
+ * @param dirname Prefix representing the directory to open (may be NULL for root).
+ * @param err     Optional return location for a GError on failure.
+ *
+ * @return Newly allocated _openslide_dir on success, or NULL on error.
+ */
 _openslide_dir* _openslide_dir_open(const char* dirname, GError** err)
 {
     _openslide_dir* d = g_new0(struct _openslide_dir, 1);
@@ -646,6 +862,17 @@ _openslide_dir* _openslide_dir_open(const char* dirname, GError** err)
     return d;
 }
 
+/**
+ * Return the next entry name from an S3-backed directory listing.
+ *
+ * The returned pointer is owned by the _openslide_dir and remains valid
+ * until _openslide_dir_close() is called.
+ *
+ * @param d   Directory iterator returned by _openslide_dir_open().
+ * @param err Unused error parameter (present for API symmetry).
+ *
+ * @return Entry name, or NULL when no more entries are available.
+ */
 const char* _openslide_dir_next(_openslide_dir* d, GError** err)
 {
     (void)err;
@@ -653,6 +880,11 @@ const char* _openslide_dir_next(_openslide_dir* d, GError** err)
     return d->entries[d->pos++];
 }
 
+/**
+ * Close an S3-backed directory listing and free all associated memory.
+ *
+ * @param d Directory iterator to close (may be NULL).
+ */
 void _openslide_dir_close(_openslide_dir* d)
 {
     if (!d) return;
