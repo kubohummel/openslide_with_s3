@@ -51,21 +51,14 @@
 #include <inttypes.h>
 #include <time.h>
 
-#define HAS_TIMEGM 1
-#define DEBUG_SIG 1
-#define USE_VIRTUAL_HOST 0
-#define USE_UNSIGNED_PAYLOAD 0
-
+static bool USE_VIRTUAL_HOST;
+static bool USE_UNSIGNED_PAYLOAD;
 static const char* REGION;
 static const char* ENDPOINT;
 static const char* BUCKET;
 static const char* ACCESS_KEY;
 static const char* SECRET_KEY;
 
-static time_t server_time_secs = 0;
-
-#define S3_READAHEAD_BLOCK (256 * 1024)
-#define S3_PREFETCH_FRONT S3_READAHEAD_BLOCK
 
 struct _openslide_file
 {
@@ -88,7 +81,7 @@ typedef struct
 } HeadCacheEntry;
 
 static GHashTable* head_cache = NULL;
-static GMutex head_cache_mutex; 
+static GMutex head_cache_mutex;
 static int head_cache_ttl = 60; /* seconds; override with OPENSLIDE_S3_HEAD_CACHE_TTL */
 
 struct MemBufCtx
@@ -119,7 +112,7 @@ static void init_head_cache(void)
         if (ttl_env)
         {
             const long v = strtol(ttl_env, NULL, 10);
-            if (v >= 0) head_cache_ttl = v; /* 0 disables caching */
+            if (v >= 0) head_cache_ttl = (int) v; /* 0 disables caching */
         }
         head_cache = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, head_cache_entry_free);
         g_once_init_leave(&initialized, 1);
@@ -129,21 +122,25 @@ static void init_head_cache(void)
 static void load_s3_creds(void)
 {
     static gsize curl_initialized = 0;
-    
+
     /* Initialize curl globally once (thread-safe) */
-    if (g_once_init_enter(&curl_initialized)) {
+    if (g_once_init_enter(&curl_initialized))
+    {
         CURLcode code = curl_global_init(CURL_GLOBAL_DEFAULT);
-        if (code != CURLE_OK) {
+        if (code != CURLE_OK)
+        {
             g_critical("curl_global_init failed: %s", curl_easy_strerror(code));
         }
         g_once_init_leave(&curl_initialized, 1);
     }
-    
+
     if (!ACCESS_KEY) ACCESS_KEY = getenv("S3_ACCESS_KEY_ID");
     if (!SECRET_KEY) SECRET_KEY = getenv("S3_SECRET_ACCESS_KEY");
     if (!REGION) REGION = getenv("S3_REGION");
     if (!ENDPOINT) ENDPOINT = getenv("S3_ENDPOINT");
     if (!BUCKET) BUCKET = getenv("S3_BUCKET");
+    if (!USE_UNSIGNED_PAYLOAD) USE_UNSIGNED_PAYLOAD = getenv("S3_USE_UNSIGNED_PAYLOAD") != NULL;
+    if (!USE_VIRTUAL_HOST) USE_VIRTUAL_HOST = getenv("S3_USE_VIRTUAL_HOST") != NULL;
 }
 
 static void hex_encode(const unsigned char* in, size_t len, char* out)
@@ -276,14 +273,15 @@ static int uri_encode_path(const char* in, char* out, size_t outsz)
 char* build_https_url(const char* path)
 {
     load_s3_creds();
-    if (!ENDPOINT || !BUCKET) {
+    if (!ENDPOINT || !BUCKET)
+    {
         g_warning("S3 credentials not configured: ENDPOINT=%s, BUCKET=%s, REGION=%s",
                   ENDPOINT ? ENDPOINT : "(null)",
                   BUCKET ? BUCKET : "(null)",
                   REGION ? REGION : "(null)");
         return NULL;
     }
-    
+
     char key_enc[4096];
     if (!uri_encode_path(path, key_enc, sizeof(key_enc))) return NULL;
     const char* scheme_end = strstr(ENDPOINT, "://");
@@ -344,14 +342,7 @@ static size_t header_cb(const char* buffer, size_t size, size_t nitems, const vo
         while (*p == ' ') p++;
 
         struct tm gm = {0};
-        if (strftime(p, 256, "%a, %d %b %Y %H:%M:%S GMT", &gm))
-        {
-#ifdef HAS_TIMEGM
-            server_time_secs = timegm(&gm);
-#else
-            server_time_secs = _mkgmtime(&gm);
-#endif
-        }
+        strftime(p, 256, "%a, %d %b %Y %H:%M:%S GMT", &gm);
     }
     return len;
 }
@@ -421,11 +412,11 @@ static struct curl_slist* sign_request(const char* method,
 
     char date8[9];
     char* amz_date = iso8601_now(date8);
+    if (!amz_date) return NULL;
     char* path = dup_path_only(https_url);
-    if (!amz_date || !path)
+    if (!amz_date)
     {
         free(amz_date);
-        free(path);
         return NULL;
     }
 
@@ -625,10 +616,10 @@ int s3_head_size(struct _openslide_file* f, off_t* size)
 }
 
 int s3_get_range_into(struct _openslide_file* f,
-                             off_t offset,
-                             unsigned char* out_buf,
-                             size_t buf_size,
-                             size_t* out_len)
+                      off_t offset,
+                      unsigned char* out_buf,
+                      size_t buf_size,
+                      size_t* out_len)
 {
     *out_len = 0;
     if (!f || !f->curl || !out_buf || !buf_size) return 1;
@@ -695,15 +686,18 @@ static char* make_relative_entry(const char* full, const char* prefix)
     const char* base = prefix ? prefix : "";
     size_t plen = strlen(base);
 
-    if (plen > 0) {
-        if (strncmp(full, base, plen) != 0) {
+    if (plen > 0)
+    {
+        if (strncmp(full, base, plen) != 0)
+        {
             // Not under the requested prefix
             return NULL;
         }
         full += plen;
     }
 
-    if (*full == '\0') {
+    if (*full == '\0')
+    {
         // This is the "directory marker" object itself; skip
         return NULL;
     }
@@ -711,17 +705,20 @@ static char* make_relative_entry(const char* full, const char* prefix)
     size_t len = strlen(full);
 
     // Strip trailing '/' so "dir/" becomes "dir"
-    if (len > 0 && full[len - 1] == '/') {
+    if (len > 0 && full[len - 1] == '/')
+    {
         len--;
     }
 
     // Only return the first path component (behave like a directory listing)
     const char* slash = memchr(full, '/', len);
-    if (slash) {
+    if (slash)
+    {
         len = (size_t)(slash - full);
     }
 
-    if (len == 0) {
+    if (len == 0)
+    {
         return NULL;
     }
 
@@ -734,19 +731,24 @@ static char* make_relative_entry(const char* full, const char* prefix)
 // Helper to append an entry to a dynamic array, growing it if needed
 // De-duplicates entries (O(n^2) but fine for small N)
 // Returns true on success, false on OOM
-static bool append_entry_to_array(char* entry, char*** keys, size_t* n, size_t* cap) {
+static bool append_entry_to_array(char* entry, char*** keys, size_t* n, size_t* cap)
+{
     // De-duplicate simple cases (small N, so O(n^2) is fine)
-    for (size_t i = 0; i < *n; i++) {
-        if (strcmp((*keys)[i], entry) == 0) {
+    for (size_t i = 0; i < *n; i++)
+    {
+        if (strcmp((*keys)[i], entry) == 0)
+        {
             g_free(entry);
             return true;
         }
     }
 
-    if (*n == *cap) {
+    if (*n == *cap)
+    {
         *cap *= 2;
         char** tmp = g_realloc(*keys, *cap * sizeof(char*));
-        if (!tmp) {
+        if (!tmp)
+        {
             g_free(entry);
             return false;
         }
@@ -757,19 +759,21 @@ static bool append_entry_to_array(char* entry, char*** keys, size_t* n, size_t* 
 }
 
 int s3_list_objects_once(const char* prefix,
-                                char*** out_keys,
-                                size_t* out_n,
-                                GError** err)
+                         char*** out_keys,
+                         size_t* out_n,
+                         GError** err)
 {
     char enc_prefix[2048];
-    if (!uri_encode_query(prefix ? prefix : "", enc_prefix, sizeof enc_prefix)) {
+    if (!uri_encode_query(prefix ? prefix : "", enc_prefix, sizeof enc_prefix))
+    {
         g_set_error(err, OPENSLIDE_ERROR, OPENSLIDE_ERROR_FAILED,
                     "Prefix encode failed");
         return 1;
     }
 
     char enc_delim[16];
-    if (!uri_encode_query("/", enc_delim, sizeof enc_delim)) {
+    if (!uri_encode_query("/", enc_delim, sizeof enc_delim))
+    {
         g_set_error(err, OPENSLIDE_ERROR, OPENSLIDE_ERROR_FAILED,
                     "Delimiter encode failed");
         return 1;
@@ -780,7 +784,7 @@ int s3_list_objects_once(const char* prefix,
     snprintf(query, sizeof(query),
              "delimiter=%s&list-type=2&max-keys=1000&prefix=%s",
              enc_delim, enc_prefix);
-    
+
     char base[4096];
     snprintf(base, sizeof(base), "%s/%s", ENDPOINT, BUCKET);
 
@@ -788,14 +792,16 @@ int s3_list_objects_once(const char* prefix,
     snprintf(full_url, sizeof(full_url), "%s?%s", base, query);
 
     struct curl_slist* hdrs = sign_request("GET", base, NULL, query);
-    if (!hdrs) {
+    if (!hdrs)
+    {
         g_set_error(err, OPENSLIDE_ERROR, OPENSLIDE_ERROR_FAILED,
                     "Signing failed");
         return 1;
     }
 
     CURL* curl = curl_easy_init();
-    if (!curl) {
+    if (!curl)
+    {
         curl_slist_free_all(hdrs);
         g_set_error(err, OPENSLIDE_ERROR, OPENSLIDE_ERROR_FAILED,
                     "curl init failed");
@@ -803,11 +809,12 @@ int s3_list_objects_once(const char* prefix,
     }
 
     struct MemBufCtx buf = {
-        .data = g_malloc(256 * 1024 + 1),  // +1 for NUL
-        .cap  = 256 * 1024,
+        .data = g_malloc(256 * 1024 + 1), // +1 for NUL
+        .cap = 256 * 1024,
         .have = 0
     };
-    if (!buf.data) {
+    if (!buf.data)
+    {
         curl_slist_free_all(hdrs);
         curl_easy_cleanup(curl);
         g_set_error(err, OPENSLIDE_ERROR, OPENSLIDE_ERROR_FAILED,
@@ -829,7 +836,8 @@ int s3_list_objects_once(const char* prefix,
     curl_slist_free_all(hdrs);
     curl_easy_cleanup(curl);
 
-    if (rc != CURLE_OK || code >= 400) {
+    if (rc != CURLE_OK || code >= 400)
+    {
         g_free(buf.data);
         g_set_error(err, OPENSLIDE_ERROR, OPENSLIDE_ERROR_FAILED,
                     "ListObjectsV2 failed: %s (HTTP %ld)",
@@ -842,7 +850,8 @@ int s3_list_objects_once(const char* prefix,
 
     size_t cap = 32, n = 0;
     char** keys = g_malloc(cap * sizeof(char*));
-    if (!keys) {
+    if (!keys)
+    {
         g_free(buf.data);
         g_set_error(err, OPENSLIDE_ERROR, OPENSLIDE_ERROR_FAILED, "OOM");
         return 1;
@@ -853,7 +862,8 @@ int s3_list_objects_once(const char* prefix,
     const char* end = p + buf.have;
 
     // 1) Parse <Key> entries (files)
-    while (p < end) {
+    while (p < end)
+    {
         const char* k1 = strstr(p, "<Key>");
         if (!k1) break;
         k1 += 5;
@@ -862,8 +872,9 @@ int s3_list_objects_once(const char* prefix,
 
         size_t klen = (size_t)(k2 - k1);
         char* full = g_malloc(klen + 1);
-        if (!full) {
-            break;  // will be treated as partial success / later error
+        if (!full)
+        {
+            break; // will be treated as partial success / later error
         }
         memcpy(full, k1, klen);
         full[klen] = '\0';
@@ -871,8 +882,10 @@ int s3_list_objects_once(const char* prefix,
         char* entry = make_relative_entry(full, prefix);
         g_free(full);
 
-        if (entry) {
-            if (!append_entry_to_array(entry, &keys, &n, &cap)) {
+        if (entry)
+        {
+            if (!append_entry_to_array(entry, &keys, &n, &cap))
+            {
                 // OOM: bail cleanly
                 for (size_t i = 0; i < n; i++) g_free(keys[i]);
                 g_free(keys);
@@ -887,12 +900,14 @@ int s3_list_objects_once(const char* prefix,
 
     // 2) Parse <CommonPrefixes><Prefix> entries (subdirectories)
     p = (const char*)buf.data;
-    while (p < end) {
+    while (p < end)
+    {
         const char* cp = strstr(p, "<CommonPrefixes>");
         if (!cp) break;
 
         const char* pr1 = strstr(cp, "<Prefix>");
-        if (!pr1) {
+        if (!pr1)
+        {
             p = cp + strlen("<CommonPrefixes>");
             continue;
         }
@@ -902,7 +917,8 @@ int s3_list_objects_once(const char* prefix,
 
         size_t plen = (size_t)(pr2 - pr1);
         char* full = g_malloc(plen + 1);
-        if (!full) {
+        if (!full)
+        {
             break;
         }
         memcpy(full, pr1, plen);
@@ -911,8 +927,10 @@ int s3_list_objects_once(const char* prefix,
         char* entry = make_relative_entry(full, prefix);
         g_free(full);
 
-        if (entry) {
-            if (!append_entry_to_array(entry, &keys, &n, &cap)) {
+        if (entry)
+        {
+            if (!append_entry_to_array(entry, &keys, &n, &cap))
+            {
                 for (size_t i = 0; i < n; i++) g_free(keys[i]);
                 g_free(keys);
                 g_free(buf.data);
