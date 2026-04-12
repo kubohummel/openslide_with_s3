@@ -59,3 +59,5 @@ option(
   value : true,
   description : 'Use ARM64 Advanced SIMD(Neon) intrinsic optimized paths',
 )
+# S3 support is always compiled in (hybrid mode).
+# At runtime, use an "s3://" path prefix to access S3 objects.

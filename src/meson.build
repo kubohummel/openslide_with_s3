@@ -76,6 +76,7 @@ openslide_sources = [
   'openslide-decode-xml.c',
   'openslide-error.c',
   'openslide-file.c',
+  'openslide-file-s3.c',
   'openslide-grid.c',
   'openslide-hash.c',
   'openslide-image.c',
@@ -95,11 +96,19 @@ openslide_sources = [
   'openslide-vendor-ventana.c',
   'openslide-vendor-zeiss.c',
 ]
+
+# S3 dependencies (always needed for hybrid local/S3 support)
+s3_c_args = []
+s3_deps = [
+  dependency('libcurl', required : true),
+  dependency('openssl', required : true),
+]
+
 libopenslide = library(
   'openslide',
   openslide_sources,
   version : soversion,
-  c_args : ['-D_OPENSLIDE_BUILDING_DLL', '-DG_LOG_DOMAIN="OpenSlide"'],
+  c_args : ['-D_OPENSLIDE_BUILDING_DLL', '-DG_LOG_DOMAIN="OpenSlide"'] + s3_c_args,
   gnu_symbol_visibility : visibility,
   include_directories : config_h_include,
   dependencies : [
@@ -119,7 +128,7 @@ libopenslide = library(
     zlib_dep,
     zstd_dep,
     libm_dep,
-  ],
+  ] + s3_deps,
   link_with: [libopenslide_image_ssse3, libopenslide_image_avx2],
   install : true,
 )
