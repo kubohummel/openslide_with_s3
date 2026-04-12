@@ -23,11 +23,36 @@
 #ifndef OPENSLIDE_FILE_S3_H
 #define OPENSLIDE_FILE_S3_H
 
+#include <stdbool.h>
+#include <stdio.h>
 #include <glib.h>
 #include <sys/types.h>
+#include <curl/curl.h>
 
+/*
+ * Canonical definition of the hybrid file handle shared between
+ * openslide-file.c and openslide-file-s3.c.  Both compilation units
+ * must see the SAME layout so that pointer casts and field accesses
+ * agree on offsets.
+ */
+struct _openslide_file {
+    bool    is_s3;
+    char   *path;       /* original path (with s3:// if applicable) */
 
-struct _openslide_file;
+    /* local backend */
+    FILE   *fp;
+
+    /* S3 backend */
+    char   *url;
+    off_t   offset;
+    off_t   length;
+    CURL   *curl;
+
+    /* S3 read-ahead cache */
+    unsigned char *cache;
+    off_t   cache_start;
+    size_t  cache_len;
+};
 
 char* build_https_url(const char* path);
 int s3_head_size(struct _openslide_file* f, off_t* size);

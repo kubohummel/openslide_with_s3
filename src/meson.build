@@ -97,25 +97,12 @@ openslide_sources = [
   'openslide-vendor-zeiss.c',
 ]
 
-# Optional S3 dependencies
+# S3 dependencies (always needed for hybrid local/S3 support)
 s3_c_args = []
-s3_deps = []
-if get_option('s3')
-  # When s3 option is enabled, S3 macro is defined, which disables S3 backend code
-  s3_c_args += ['-DS3']
-  # In this case, we use filesystem, so we may still need curl for other purposes
-  s3_deps += [
-    dependency('libcurl', required : true),
-    dependency('openssl', required : true),
-  ]
-else
-  # When s3 option is disabled, S3 macro is NOT defined, which enables S3 backend code
-  # In this case, we definitely need curl and openssl
-  s3_deps += [
-    dependency('libcurl', required : true),
-    dependency('openssl', required : true),
-  ]
-endif
+s3_deps = [
+  dependency('libcurl', required : true),
+  dependency('openssl', required : true),
+]
 
 libopenslide = library(
   'openslide',

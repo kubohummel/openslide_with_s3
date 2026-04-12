@@ -624,6 +624,113 @@ const char *openslide_get_version(void);
 //@}
 
 /**
+ * @name S3 Configuration
+ * Functions for configuring S3 backend parameters at runtime.
+ * These override the corresponding environment variables (S3_ENDPOINT,
+ * S3_BUCKET, S3_REGION, S3_ACCESS_KEY_ID, S3_SECRET_ACCESS_KEY, etc.).
+ * Must be called before opening any S3-backed files.
+ */
+//@{
+
+/**
+ * Set the S3 endpoint URL.
+ *
+ * Overrides the @c S3_ENDPOINT environment variable.
+ *
+ * @param endpoint The S3 endpoint URL (e.g. "https://s3.amazonaws.com").
+ */
+OPENSLIDE_PUBLIC()
+void openslide_set_s3_endpoint(const char *endpoint);
+
+/**
+ * Set the S3 bucket name.
+ *
+ * Overrides the @c S3_BUCKET environment variable.
+ *
+ * @param bucket The S3 bucket name.
+ */
+OPENSLIDE_PUBLIC()
+void openslide_set_s3_bucket(const char *bucket);
+
+/**
+ * Set the S3 region.
+ *
+ * Overrides the @c S3_REGION environment variable.
+ *
+ * @param region The AWS region (e.g. "us-east-1").
+ */
+OPENSLIDE_PUBLIC()
+void openslide_set_s3_region(const char *region);
+
+/**
+ * Set S3 access credentials.
+ *
+ * Overrides the @c S3_ACCESS_KEY_ID and @c S3_SECRET_ACCESS_KEY
+ * environment variables.
+ *
+ * @param access_key The access key ID.
+ * @param secret_key The secret access key.
+ */
+OPENSLIDE_PUBLIC()
+void openslide_set_s3_credentials(const char *access_key,
+                                  const char *secret_key);
+
+/**
+ * Enable or disable virtual-hosted-style S3 URLs.
+ *
+ * Overrides the @c S3_USE_VIRTUAL_HOST environment variable.
+ *
+ * @param use true to enable virtual-hosted-style URLs.
+ */
+OPENSLIDE_PUBLIC()
+void openslide_set_s3_virtual_host(bool use);
+
+/**
+ * Enable or disable unsigned S3 payloads.
+ *
+ * Overrides the @c S3_USE_UNSIGNED_PAYLOAD environment variable.
+ *
+ * @param use true to use unsigned payloads.
+ */
+OPENSLIDE_PUBLIC()
+void openslide_set_s3_unsigned_payload(bool use);
+
+/**
+ * Set the URL prefix used to identify S3 paths.
+ *
+ * The default is "s3://".  Paths starting with this prefix are routed
+ * to the S3 backend; all other paths use local file I/O.
+ *
+ * @param prefix The new prefix string (e.g. "s3://").
+ */
+OPENSLIDE_PUBLIC()
+void openslide_set_s3_prefix(const char *prefix);
+
+/**
+ * Set the S3 read-ahead block size in bytes.
+ *
+ * Overrides the @c S3_READAHEAD_BLOCK environment variable.
+ * The default is 262144 (256 KB).
+ *
+ * @param size Block size in bytes (must be > 0).
+ */
+OPENSLIDE_PUBLIC()
+void openslide_set_s3_readahead_block(long size);
+
+/**
+ * Set the TTL for the S3 HEAD metadata cache, in seconds.
+ *
+ * Overrides the @c OPENSLIDE_S3_HEAD_CACHE_TTL environment variable.
+ * The default is 60.  Set to 0 to disable caching.
+ *
+ * @param ttl TTL in seconds (>= 0).
+ */
+OPENSLIDE_PUBLIC()
+void openslide_set_s3_head_cache_ttl(int ttl);
+
+//@}
+
+/**
  * @mainpage OpenSlide
  *
  * OpenSlide is a C library that provides a simple interface to read

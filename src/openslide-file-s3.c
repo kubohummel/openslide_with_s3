@@ -37,8 +37,7 @@
 #include "openslide-private.h"
 #include "openslide-file-s3.h"
 
-#ifdef S3
-/* S3 helper functions - only compile when S3 IS defined */
+/* S3 helper functions - always compiled for hybrid local/S3 support */
 #include <curl/curl.h>
 #include <openssl/hmac.h>
 #include <openssl/sha.h>
@@ -58,20 +57,21 @@ static const char* BUCKET;
 static const char* ACCESS_KEY;
 static const char* SECRET_KEY;
 
+/* Owned copies for values set via public setters */
+static char *user_region;
+static char *user_endpoint;
+static char *user_bucket;
+static char *user_access_key;
+static char *user_secret_key;
 
-struct _openslide_file
-{
-    char* path;
-    char* url;
-    off_t offset;
-    off_t length;
-    CURL* curl;
+/* File-level signing key cache (so setters can invalidate it) */
+static unsigned char cached_signing_key[32];
+static char cached_signing_date[9] = {0};
+static GMutex signing_key_mutex;
+static gsize signing_key_mutex_initialized = 0;
 
-    /* Read-ahead cache */
-    unsigned char* cache;
-    off_t cache_start;
-    size_t cache_len;
-};
+
+/* struct _openslide_file is defined in openslide-file-s3.h */
 
 typedef struct
 {
@@ -300,29 +300,22 @@ static void derive_sigv4_key(const char* secret, const char* date, const char* s
  */
 static void get_sigv4_key(const char* date, unsigned char out[32])
 {
-    /* Cached signing key for a given date (YYYYMMDD). */
-    static unsigned char cached_signing_key[32];
-    static char cached_date[9] = {0};
-
-    static GMutex signing_key_mutex;
-    static gsize initialized = 0;
-
-    if (g_once_init_enter(&initialized))
+    if (g_once_init_enter(&signing_key_mutex_initialized))
     {
         g_mutex_init(&signing_key_mutex);
-        g_once_init_leave(&initialized, 1);
+        g_once_init_leave(&signing_key_mutex_initialized, 1);
     }
 
     g_mutex_lock(&signing_key_mutex);
 
-    if (cached_date[0] != '\0' && strcmp(cached_date, date) == 0)
+    if (cached_signing_date[0] != '\0' && strcmp(cached_signing_date, date) == 0)
     {
         memcpy(out, cached_signing_key, 32);
     }
     else
     {
         derive_sigv4_key(SECRET_KEY, date, "s3", cached_signing_key);
-        memcpy(cached_date, date, 9);
+        memcpy(cached_signing_date, date, 9);
         memcpy(out, cached_signing_key, 32);
     }
 
@@ -834,9 +827,22 @@ int s3_head_size(struct _openslide_file* f, off_t* size)
     if (head_cache_ttl > 0)
     {
         g_mutex_lock(&head_cache_mutex);
+
+        /* Evict expired entries to prevent unbounded growth */
+        time_t now = time(NULL);
+        GHashTableIter iter;
+        gpointer key, value;
+        g_hash_table_iter_init(&iter, head_cache);
+        while (g_hash_table_iter_next(&iter, &key, &value))
+        {
+            HeadCacheEntry *old = value;
+            if ((now - old->saved) >= head_cache_ttl)
+                g_hash_table_iter_remove(&iter);
+        }
+
         HeadCacheEntry* e = g_new(HeadCacheEntry, 1);
         e->size = *size;
-        e->saved = time(NULL);
+        e->saved = now;
         g_hash_table_replace(head_cache, g_strdup(f->url), e);
         g_mutex_unlock(&head_cache_mutex);
         g_debug("S3 HEAD cache store: url=%s size=%" PRId64, f->url, (int64_t)*size);
@@ -1240,4 +1246,75 @@ int s3_list_objects_once(const char* prefix,
     return 0;
 }
 
-#endif /* S3 */
+/* ================================================================
+ *  Public S3 configuration setters
+ * ================================================================ */
+
+static void invalidate_signing_key_cache(void)
+{
+    if (g_once_init_enter(&signing_key_mutex_initialized))
+    {
+        g_mutex_init(&signing_key_mutex);
+        g_once_init_leave(&signing_key_mutex_initialized, 1);
+    }
+    g_mutex_lock(&signing_key_mutex);
+    cached_signing_date[0] = '\0';
+    g_mutex_unlock(&signing_key_mutex);
+}
+
+OPENSLIDE_PUBLIC()
+void openslide_set_s3_endpoint(const char *endpoint)
+{
+    g_free(user_endpoint);
+    user_endpoint = g_strdup(endpoint);
+    ENDPOINT = user_endpoint;
+}
+
+OPENSLIDE_PUBLIC()
+void openslide_set_s3_bucket(const char *bucket)
+{
+    g_free(user_bucket);
+    user_bucket = g_strdup(bucket);
+    BUCKET = user_bucket;
+}
+
+OPENSLIDE_PUBLIC()
+void openslide_set_s3_region(const char *region)
+{
+    g_free(user_region);
+    user_region = g_strdup(region);
+    REGION = user_region;
+    invalidate_signing_key_cache();
+}
+
+OPENSLIDE_PUBLIC()
+void openslide_set_s3_credentials(const char *access_key,
+                                  const char *secret_key)
+{
+    g_free(user_access_key);
+    g_free(user_secret_key);
+    user_access_key = g_strdup(access_key);
+    user_secret_key = g_strdup(secret_key);
+    ACCESS_KEY = user_access_key;
+    SECRET_KEY = user_secret_key;
+    invalidate_signing_key_cache();
+}
+
+OPENSLIDE_PUBLIC()
+void openslide_set_s3_virtual_host(bool use)
+{
+    USE_VIRTUAL_HOST = use;
+}
+
+OPENSLIDE_PUBLIC()
+void openslide_set_s3_unsigned_payload(bool use)
+{
+    USE_UNSIGNED_PAYLOAD = use;
+}
+
+OPENSLIDE_PUBLIC()
+void openslide_set_s3_head_cache_ttl(int ttl)
+{
+    if (ttl >= 0)
+        head_cache_ttl = ttl;
+}
